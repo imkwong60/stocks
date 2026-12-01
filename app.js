@@ -90,6 +90,7 @@
   var watchlistDrag = null;
   var quotes = {};
   var corporateEvents = {}; // key -> events payload
+  var fundamentalsCache = {};
 
   var currentPage = 'watchlist';
   var pageVersion = 0;
@@ -1065,11 +1066,7 @@
     priceEl.style.color = priceColor;
     changeEl.textContent = ch.text;
     changeEl.className = 'stock-change ' + ch.cls;
-    var map = {
-      open: formatPrice(q.open, q.market, q.symbol), prev: formatPrice(q.prevClose, q.market, q.symbol),
-      high: formatPrice(q.high, q.market, q.symbol), low: formatPrice(q.low, q.market, q.symbol),
-      vol: formatVol(q.volume), time: q.time || '—'
-    };
+    var map = { vol: formatVol(q.volume), time: q.time || '—' };
     Object.keys(map).forEach(function (k) {
       var el = root.querySelector('[data-field="' + k + '"]');
       if (el) el.textContent = map[k];
@@ -1128,6 +1125,66 @@
     var p = String(iso).split('-');
     if (p.length !== 3) return iso;
     return p[0] + '年' + Number(p[1]) + '月' + Number(p[2]) + '日';
+  }
+
+  function reportSearchUrl(market, symbol) {
+    if (market === 'hk') {
+      var code = String(symbol).replace(/\D/g, '').replace(/^0+/, '') || '0';
+      return 'https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode=' +
+        encodeURIComponent(code) + '&newsTitle=' + encodeURIComponent('業績');
+    }
+    return 'https://www.sec.gov/edgar/search/#/q=' + encodeURIComponent(symbol) +
+      '&forms=10-K%2C10-Q%2C20-F%2C6-K';
+  }
+
+  function renderFundamentalsHtml(data, market, symbol) {
+    function metric(value, suffix, decimals) {
+      var n = Number(value);
+      return value == null || !Number.isFinite(n) ? '—' : n.toFixed(decimals) + suffix;
+    }
+    var reportLink = isIndexSymbol(market, symbol) ? '' :
+      '<div style="margin-top:12px"><a class="pill primary" href="' +
+        escapeHtml(reportSearchUrl(market, symbol)) +
+        '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;text-decoration:none">' +
+        '查看／下載最新業績報告</a><div style="margin-top:6px;font-size:11px;color:var(--text-tertiary)">' +
+        '將開啟官方公告搜尋，可下載最新業績公告 PDF</div></div>';
+    if (!data || data.error) {
+      return '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);color:var(--text-tertiary);font-size:13px">' +
+        '公司基本資料暫不可用' + reportLink + '</div>';
+    }
+    var items = [
+      { title: '市盈率（TTM）', value: metric(data.peRatio, ' 倍', 2) },
+      { title: '派息比率', value: metric(data.payoutRatio == null ? null : data.payoutRatio * 100, '%', 2) },
+      { title: '52週最高', value: formatPrice(data.yearHigh, market, symbol) },
+      { title: '52週最低', value: formatPrice(data.yearLow, market, symbol) }
+    ];
+    var cards = items.map(function (item) {
+      return '<div class="detail-item"><label>' + item.title + '</label><span>' +
+        escapeHtml(item.value) + '</span></div>';
+    }).join('');
+    return '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">' +
+      '<div style="font-weight:600;font-size:14px;margin-bottom:8px">估值與歷史區間</div>' +
+      '<div class="detail-grid">' + cards + '</div>' +
+      '<div style="margin-top:8px;font-size:11px;color:var(--text-tertiary)">市盈率按最新股價及過去十二個月每股盈利估算；派息比率缺少來源數據時按近12月派息／TTM EPS估算。資料來源：Yahoo Finance</div>' +
+      reportLink + '</div>';
+  }
+
+  async function loadFundamentals(market, symbol) {
+    var key = makeKey(market, symbol);
+    if (fundamentalsCache[key] && Date.now() - fundamentalsCache[key]._ts < 6 * 3600 * 1000) {
+      return fundamentalsCache[key];
+    }
+    var res = await fetch(marketApiUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ action: 'fundamentals', item: { market: market, symbol: symbol } })
+    });
+    var payload = await res.json();
+    if (!res.ok) throw new Error(payload.error || 'fundamentals failed');
+    payload._ts = Date.now();
+    fundamentalsCache[key] = payload;
+    return payload;
   }
 
   function renderEventsHtml(ev) {
@@ -2244,13 +2301,10 @@
           : (q.market === 'hk' ? '列表：騰訊財經 · 可按「更新即時報價」' : '列表：騰訊財經 · 可按「更新即時報價」')) +
       '</div>' +
       '<div class="detail-grid">' +
-      '<div class="detail-item"><label>今開</label><span data-field="open">' + formatPrice(q.open, q.market, q.symbol) + '</span></div>' +
-      '<div class="detail-item"><label>昨收</label><span data-field="prev">' + formatPrice(q.prevClose, q.market, q.symbol) + '</span></div>' +
-      '<div class="detail-item"><label>最高</label><span data-field="high">' + formatPrice(q.high, q.market, q.symbol) + '</span></div>' +
-      '<div class="detail-item"><label>最低</label><span data-field="low">' + formatPrice(q.low, q.market, q.symbol) + '</span></div>' +
       '<div class="detail-item"><label>成交量</label><span data-field="vol">' + formatVol(q.volume) + '</span></div>' +
       '<div class="detail-item"><label>更新時間</label><span data-field="time" style="font-size:13px">' + escapeHtml(q.time || '—') + '</span></div>' +
       '</div>' +
+      '<div id="modal-fundamentals"><div style="margin-top:16px;color:var(--text-tertiary);font-size:13px">載入公司基本資料…</div></div>' +
       '<div id="modal-events"><div style="margin-top:16px;color:var(--text-tertiary);font-size:13px">載入企業日程…</div></div>' +
       '<div class="modal-actions">' +
       '<button class="pill ' + (inWatch ? '' : 'primary') + '" id="modal-toggle">' + (inWatch ? '移出自選' : '加入自選') + '</button>' +
@@ -2262,6 +2316,15 @@
       if (selectedKey !== key) return; // 防競態：已切到其他股票／已關閉
       var box = document.getElementById('modal-events');
       if (box) box.innerHTML = renderEventsHtml(ev);
+    });
+    loadFundamentals(q.market, q.symbol).then(function (data) {
+      if (selectedKey !== key) return;
+      var box = document.getElementById('modal-fundamentals');
+      if (box) box.innerHTML = renderFundamentalsHtml(data, q.market, q.symbol);
+    }).catch(function () {
+      if (selectedKey !== key) return;
+      var box = document.getElementById('modal-fundamentals');
+      if (box) box.innerHTML = renderFundamentalsHtml(null, q.market, q.symbol);
     });
     var liveBtn = document.getElementById('modal-live-refresh');
     if (liveBtn) {
