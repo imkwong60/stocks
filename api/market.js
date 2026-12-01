@@ -420,55 +420,53 @@ async function fetchHkLatestReport(item) {
   const stock = stockInfo.find((entry) => String(entry.code).replace(/^0+/, '') === code.replace(/^0+/, ''));
   if (!stock) throw new Error('HKEX stock not found');
 
-  const now = new Date();
-  for (const months of [12, 36]) {
-    const from = new Date(now);
-    from.setMonth(from.getMonth() - months);
-    const form = new URLSearchParams({
-      lang: 'ZH',
-      category: '0',
-      market: 'SEHK',
-      searchType: '0',
-      documentType: '',
-      t1code: '',
-      t2Gcode: '',
-      t2code: '',
-      stockId: String(stock.stockId),
-      from: from.toISOString().slice(0, 10),
-      to: now.toISOString().slice(0, 10),
-      title: '業績'
-    });
-    const results = await fetch(base + '/search/titlesearch.xhtml', {
-      method: 'POST',
-      headers: {
-        ...headers,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Origin: base,
-        Referer: pageUrl,
-        ...(cookie ? { Cookie: cookie } : {})
-      },
-      body: form.toString(),
-      signal: AbortSignal.timeout(15000)
-    });
-    if (!results.ok) throw new Error('HKEX report search HTTP ' + results.status);
-    cookie = [cookie, cookiesFromResponse(results)].filter(Boolean).join('; ');
-    const html = await results.text();
-    const rows = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
-    for (const row of rows) {
-      if (!/業績/.test(row)) continue;
-      const link = row.match(/<a\b[^>]*href="([^"]+\.pdf)"[^>]*>([\s\S]*?)<\/a>/i);
-      if (!link) continue;
-      const dateMatch = row.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
-      return {
-        market: item.market,
-        symbol: item.symbol,
-        title: decodeHtml(link[2].replace(/<[^>]*>/g, '').trim()),
-        date: dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null,
-        url: new URL(decodeHtml(link[1]), base).toString(),
-        source: 'HKEX'
-      };
-    }
+  const form = new URLSearchParams({
+    lang: 'ZH',
+    category: '0',
+    market: 'SEHK',
+    searchType: '0',
+    documentType: '',
+    t1code: '',
+    t2Gcode: '',
+    t2code: '',
+    stockId: String(stock.stockId),
+    from: '2000-01-01',
+    to: '2099-12-31',
+    title: '業績'
+  });
+  const results = await fetch(base + '/search/titlesearch.xhtml', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: base,
+      Referer: pageUrl,
+      ...(cookie ? { Cookie: cookie } : {})
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!results.ok) throw new Error('HKEX report search HTTP ' + results.status);
+  const html = await results.text();
+  const rows = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+  let latest = null;
+  for (const row of rows) {
+    if (!/業績/.test(row)) continue;
+    const link = row.match(/<a\b[^>]*href="([^"]+\.pdf)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!link) continue;
+    const dateMatch = row.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+    const date = dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null;
+    if (latest && date && latest.date && date <= latest.date) continue;
+    latest = {
+      market: item.market,
+      symbol: item.symbol,
+      title: decodeHtml(link[2].replace(/<[^>]*>/g, '').trim()),
+      date,
+      url: new URL(decodeHtml(link[1]), base).toString(),
+      source: 'HKEX'
+    };
   }
+  if (latest) return latest;
   throw new Error('No HKEX earnings report found');
 }
 
