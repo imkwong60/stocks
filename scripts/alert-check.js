@@ -182,8 +182,7 @@ async function fetchHkAnnouncements(item) {
   if (!Array.isArray(rows)) throw new Error('HKEX announcement search returned invalid results');
   const announcements = [];
   for (const row of rows) {
-    const text = [row.SHORT_TEXT, row.LONG_TEXT, row.TITLE]
-      .filter(Boolean).join(' ');
+    const text = row.LONG_TEXT || row.SHORT_TEXT || row.TITLE || '';
     if (!MAJOR_ANNOUNCEMENT.test(text)) continue;
     const dateMatch = String(row.DATE_TIME || '').match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
     const date = dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null;
@@ -193,6 +192,7 @@ async function fetchHkAnnouncements(item) {
       .replace(/\s+/g, ' ').trim();
     announcements.push({
       key: String(row.NEWS_ID || date + ':' + url),
+      name: row.STOCK_NAME || item.symbol,
       title,
       date,
       url
@@ -300,30 +300,41 @@ async function main() {
     }
 
     const hkItems = items.filter((item) => item.market === 'hk' && /^\d{1,5}$/.test(String(item.symbol)));
-    const announcementHits = [];
-    for (const item of hkItems) {
+    const uniqueHkItems = Array.from(new Map(hkItems.map((item) => [
+      String(item.symbol).replace(/\D/g, '').padStart(5, '0'),
+      item
+    ])).values());
+    const announcementHits = new Map();
+    const batchAnnouncementKeys = new Set();
+    for (const item of uniqueHkItems) {
       const symbol = String(item.symbol).replace(/\D/g, '').padStart(5, '0');
       try {
         const announcements = await fetchHkAnnouncements(item);
         const seen = Array.isArray(lastAnnouncements[symbol]) ? lastAnnouncements[symbol] : [];
         announcements.forEach((announcement) => {
-          if (seen.indexOf(announcement.key) === -1) {
-            announcementHits.push({
-              symbol: item.symbol,
-              name: (quotesMap['hk:' + String(item.symbol).toUpperCase()] || {}).name || item.symbol,
-              announcement
-            });
-          }
+          const eventKey = symbol + ':' + announcement.key;
+          if (seen.indexOf(announcement.key) !== -1 || batchAnnouncementKeys.has(eventKey)) return;
+          batchAnnouncementKeys.add(eventKey);
+          const displayKey = symbol + ':' + announcement.title.toLocaleLowerCase().replace(/\s+/g, ' ').trim();
+          const existing = announcementHits.get(displayKey);
+          if (existing) existing.keys.push(announcement.key);
+          else announcementHits.set(displayKey, {
+            symbol,
+            name: announcement.name || item.symbol,
+            announcement,
+            keys: [announcement.key]
+          });
         });
       } catch (e) {
         console.warn('HKEX announcement check failed for ' + symbol, e.message);
       }
     }
 
-    if (announcementHits.length) {
-      const body = announcementHits.slice(0, 5).map((hit) =>
+    const announcementList = Array.from(announcementHits.values());
+    if (announcementList.length) {
+      const body = announcementList.slice(0, 5).map((hit) =>
         hit.name + '：' + hit.announcement.title
-      ).join(' · ') + (announcementHits.length > 5 ? ' 等' + announcementHits.length + '則' : '');
+      ).join(' · ') + (announcementList.length > 5 ? ' 等' + announcementList.length + '則' : '');
       try {
         await webpush.sendNotification(
           {
@@ -336,16 +347,15 @@ async function main() {
           JSON.stringify({
             title: '港交所重大公告',
             body,
-            url: announcementHits[0].announcement.url,
+            url: announcementList[0].announcement.url,
             tag: 'hkex-announcement-' + utcDay()
           })
         );
         sent += 1;
-        announcementHits.forEach((hit) => {
-          const symbol = String(hit.symbol).replace(/\D/g, '').padStart(5, '0');
-          const seen = Array.isArray(lastAnnouncements[symbol]) ? lastAnnouncements[symbol] : [];
-          seen.push(hit.announcement.key);
-          lastAnnouncements[symbol] = seen.slice(-50);
+        announcementList.forEach((hit) => {
+          const seen = Array.isArray(lastAnnouncements[hit.symbol]) ? lastAnnouncements[hit.symbol] : [];
+          seen.push(...hit.keys);
+          lastAnnouncements[hit.symbol] = seen.slice(-50);
         });
       } catch (err) {
         if (err && (err.statusCode === 404 || err.statusCode === 410)) continue;
