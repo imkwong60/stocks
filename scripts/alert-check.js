@@ -11,6 +11,9 @@ const SUPABASE_URL = process.env.SUPABASE_URL || 'https://wanknivxcsrasdkkxmfr.s
 const SUPABASE_KEY = process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
 const REGISTRY_ID = 'quote_push_registry_v1';
 const ALERT_PCT = 5;
+const HKEX_BASE = 'https://www1.hkexnews.hk';
+const HKEX_LOOKBACK_DAYS = 3;
+const MAJOR_ANNOUNCEMENT = /(業績|盈利預警|盈利警告|盈警|盈喜|盈利預告|利潤預警|利潤警告|內幕消息|須予披露交易|主要交易|非常重大收購|供股|股份回購|停牌|復牌|profit\s+warning|profit\s+alert|profit\s+forecast|profit\s+guidance|inside\s+information|discloseable\s+transaction|major\s+transaction|very\s+substantial\s+acquisition|rights\s+issue|share\s+repurchase|trading\s+update|suspension\s+of\s+trading|resumption\s+of\s+trading|preliminary\s+results|annual\s+results|interim\s+results|quarterly\s+results|final\s+results|results\s+announcement)/i;
 
 function toWire(item) {
   const sym = String(item.symbol || '').toUpperCase();
@@ -80,7 +83,7 @@ async function sbGet(id) {
       Accept: 'application/json'
     }
   });
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error('Supabase read HTTP ' + res.status);
   const rows = await res.json();
   return rows && rows[0] ? rows[0].data : null;
 }
@@ -96,11 +99,104 @@ async function sbUpsert(id, data) {
     },
     body: JSON.stringify({ id, data, updated_at: new Date().toISOString() })
   });
-  return res.ok;
+  if (!res.ok) throw new Error('Supabase upsert HTTP ' + res.status);
+  return true;
 }
 
 function utcDay() {
   return new Date().toISOString().slice(0, 10);
+}
+
+function hkDate(daysAgo) {
+  const date = new Date(Date.now() + 8 * 60 * 60 * 1000 - daysAgo * 24 * 60 * 60 * 1000);
+  return date.toISOString().slice(0, 10);
+}
+
+function decodeHtml(text) {
+  return String(text)
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (match, code) => String.fromCodePoint(Number(code)));
+}
+
+async function fetchHkAnnouncements(item) {
+  const pageUrl = HKEX_BASE + '/search/titlesearch.xhtml?lang=zh';
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (compatible; QuotePWA/1.0)',
+    Accept: 'text/html,application/json'
+  };
+  const page = await fetch(pageUrl, { headers, signal: AbortSignal.timeout(10000) });
+  if (!page.ok) throw new Error('HKEX search HTTP ' + page.status);
+  let cookie = page.headers.get('set-cookie') || '';
+  cookie = cookie.split(/,(?=\s*[^;,=\s]+=)/).map((value) => value.split(';')[0]).join('; ');
+
+  const code = String(item.symbol).replace(/\D/g, '').padStart(5, '0');
+  const lookupUrl = HKEX_BASE + '/search/partial.do?lang=ZH&type=A&name=' + encodeURIComponent(code) +
+    '&market=SEHK&callback=callback';
+  const lookup = await fetch(lookupUrl, {
+    headers: { ...headers, Referer: pageUrl, ...(cookie ? { Cookie: cookie } : {}) },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!lookup.ok) throw new Error('HKEX stock lookup HTTP ' + lookup.status);
+  const lookupCookies = lookup.headers.get('set-cookie') || '';
+  cookie = [cookie, lookupCookies.split(/,(?=\s*[^;,=\s]+=)/)
+    .map((value) => value.split(';')[0]).join('; ')].filter(Boolean).join('; ');
+  const jsonp = await lookup.text();
+  const jsonMatch = jsonp.match(/callback\(([\s\S]*)\)\s*;?\s*$/);
+  if (!jsonMatch) throw new Error('HKEX stock lookup returned invalid data');
+  const stockInfo = JSON.parse(jsonMatch[1]).stockInfo || [];
+  const stock = stockInfo.find((entry) => String(entry.code).replace(/^0+/, '') === code.replace(/^0+/, ''));
+  if (!stock) throw new Error('HKEX stock not found: ' + code);
+
+  const form = new URLSearchParams({
+    lang: 'ZH',
+    category: '0',
+    market: 'SEHK',
+    searchType: '0',
+    documentType: '',
+    t1code: '',
+    t2Gcode: '',
+    t2code: '',
+    stockId: String(stock.stockId),
+    from: hkDate(HKEX_LOOKBACK_DAYS),
+    to: hkDate(0),
+    title: ''
+  });
+  const results = await fetch(HKEX_BASE + '/search/titlesearch.xhtml', {
+    method: 'POST',
+    headers: {
+      ...headers,
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Origin: HKEX_BASE,
+      Referer: pageUrl,
+      ...(cookie ? { Cookie: cookie } : {})
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!results.ok) throw new Error('HKEX announcement search HTTP ' + results.status);
+
+  const html = await results.text();
+  const rows = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+  const announcements = [];
+  for (const row of rows) {
+    const link = row.match(/<a\b[^>]*href="([^"]+\.pdf(?:\?[^"]*)?)"[^>]*>([\s\S]*?)<\/a>/i);
+    if (!link) continue;
+    const title = decodeHtml(link[2].replace(/<[^>]*>/g, '').trim());
+    if (!MAJOR_ANNOUNCEMENT.test(title)) continue;
+    const dateMatch = row.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+    const date = dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null;
+    announcements.push({
+      key: date + ':' + new URL(decodeHtml(link[1]), HKEX_BASE).toString(),
+      title,
+      date,
+      url: new URL(decodeHtml(link[1]), HKEX_BASE).toString()
+    });
+  }
+  return announcements;
 }
 
 function configureVapid() {
@@ -154,6 +250,8 @@ async function main() {
     }
     checked += items.length;
     const lastAlerts = device.lastAlerts && typeof device.lastAlerts === 'object' ? device.lastAlerts : {};
+    const lastAnnouncements = device.lastAnnouncements && typeof device.lastAnnouncements === 'object'
+      ? device.lastAnnouncements : {};
     const hits = [];
 
     items.forEach((item) => {
@@ -199,7 +297,64 @@ async function main() {
       }
     }
 
-    updatedDevices.push(Object.assign({}, device, { lastAlerts: lastAlerts }));
+    const hkItems = items.filter((item) => item.market === 'hk' && /^\d{1,5}$/.test(String(item.symbol)));
+    const announcementHits = [];
+    for (const item of hkItems) {
+      const symbol = String(item.symbol).replace(/\D/g, '').padStart(5, '0');
+      try {
+        const announcements = await fetchHkAnnouncements(item);
+        const seen = Array.isArray(lastAnnouncements[symbol]) ? lastAnnouncements[symbol] : [];
+        announcements.forEach((announcement) => {
+          if (seen.indexOf(announcement.key) === -1) {
+            announcementHits.push({
+              symbol: item.symbol,
+              name: (quotesMap['hk:' + String(item.symbol).toUpperCase()] || {}).name || item.symbol,
+              announcement
+            });
+          }
+        });
+      } catch (e) {
+        console.warn('HKEX announcement check failed for ' + symbol, e.message);
+      }
+    }
+
+    if (announcementHits.length) {
+      const body = announcementHits.slice(0, 5).map((hit) =>
+        hit.name + '：' + hit.announcement.title
+      ).join(' · ') + (announcementHits.length > 5 ? ' 等' + announcementHits.length + '則' : '');
+      try {
+        await webpush.sendNotification(
+          {
+            endpoint: device.endpoint,
+            keys: {
+              p256dh: device.keys.p256dh,
+              auth: device.keys.auth
+            }
+          },
+          JSON.stringify({
+            title: '港交所重大公告',
+            body,
+            url: announcementHits[0].announcement.url,
+            tag: 'hkex-announcement-' + utcDay()
+          })
+        );
+        sent += 1;
+        announcementHits.forEach((hit) => {
+          const symbol = String(hit.symbol).replace(/\D/g, '').padStart(5, '0');
+          const seen = Array.isArray(lastAnnouncements[symbol]) ? lastAnnouncements[symbol] : [];
+          seen.push(hit.announcement.key);
+          lastAnnouncements[symbol] = seen.slice(-50);
+        });
+      } catch (err) {
+        if (err && (err.statusCode === 404 || err.statusCode === 410)) continue;
+        console.warn('HKEX announcement push failed', err.statusCode || err.message);
+      }
+    }
+
+    updatedDevices.push(Object.assign({}, device, {
+      lastAlerts,
+      lastAnnouncements
+    }));
   }
 
   await sbUpsert(REGISTRY_ID, { devices: updatedDevices });
