@@ -237,6 +237,7 @@ async function main() {
   let sent = 0;
   let checked = 0;
   const updatedDevices = [];
+  const announcementCache = new Map();
 
   for (const device of devices) {
     if (!device || !device.endpoint || !device.keys || !Array.isArray(device.items) || !device.items.length) {
@@ -311,7 +312,10 @@ async function main() {
     for (const item of uniqueHkItems) {
       const symbol = String(item.symbol).replace(/\D/g, '').padStart(5, '0');
       try {
-        const announcements = await fetchHkAnnouncements(item);
+        if (!announcementCache.has(symbol)) {
+          announcementCache.set(symbol, fetchHkAnnouncements(item));
+        }
+        const announcements = await announcementCache.get(symbol);
         const seen = Array.isArray(lastAnnouncements[symbol]) ? lastAnnouncements[symbol] : [];
         announcements.forEach((announcement) => {
           const eventKey = symbol + ':' + announcement.key;
