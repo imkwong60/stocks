@@ -13,7 +13,7 @@ const REGISTRY_ID = 'quote_push_registry_v1';
 const ALERT_PCT = 5;
 const HKEX_BASE = 'https://www1.hkexnews.hk';
 const HKEX_LOOKBACK_DAYS = 3;
-const MAJOR_ANNOUNCEMENT = /(業績|盈利預警|盈利警告|盈警|盈喜|盈利預告|利潤預警|利潤警告|內幕消息|須予披露交易|主要交易|非常重大收購|供股|股份回購|停牌|復牌|profit\s+warning|profit\s+alert|profit\s+forecast|profit\s+guidance|inside\s+information|discloseable\s+transaction|major\s+transaction|very\s+substantial\s+acquisition|rights\s+issue|share\s+repurchase|trading\s+update|suspension\s+of\s+trading|resumption\s+of\s+trading|preliminary\s+results|annual\s+results|interim\s+results|quarterly\s+results|final\s+results|results\s+announcement)/i;
+const MAJOR_ANNOUNCEMENT = /(業績|盈利預警|盈利警告|盈警|盈喜|盈利預告|利潤預警|利潤警告|內幕消息|須予披露交易|主要交易|非常重大收購|供股|股份回購|股份購回|停牌|復牌|profit\s+warning|profit\s+alert|profit\s+forecast|profit\s+guidance|inside\s+information|discloseable\s+transaction|major\s+transaction|very\s+substantial\s+acquisition|rights\s+issue|share\s+repurchase|trading\s+update|suspension\s+of\s+trading|resumption\s+of\s+trading|preliminary\s+results|annual\s+results|interim\s+results|quarterly\s+results|final\s+results|results\s+announcement)/i;
 
 function toWire(item) {
   const sym = String(item.symbol || '').toUpperCase();
@@ -151,49 +151,51 @@ async function fetchHkAnnouncements(item) {
   const stock = stockInfo.find((entry) => String(entry.code).replace(/^0+/, '') === code.replace(/^0+/, ''));
   if (!stock) throw new Error('HKEX stock not found: ' + code);
 
-  const form = new URLSearchParams({
-    lang: 'ZH',
+  const query = new URLSearchParams({
+    sortDir: '0',
+    sortByOptions: 'DateTime',
     category: '0',
     market: 'SEHK',
-    searchType: '0',
+    stockId: String(stock.stockId),
     documentType: '',
+    fromDate: hkDate(HKEX_LOOKBACK_DAYS).replace(/-/g, ''),
+    toDate: hkDate(0).replace(/-/g, ''),
+    title: '',
+    searchType: '0',
     t1code: '',
     t2Gcode: '',
     t2code: '',
-    stockId: String(stock.stockId),
-    from: hkDate(HKEX_LOOKBACK_DAYS),
-    to: hkDate(0),
-    title: ''
+    rowRange: '100',
+    lang: 'ZH'
   });
-  const results = await fetch(HKEX_BASE + '/search/titlesearch.xhtml', {
-    method: 'POST',
-    headers: {
-      ...headers,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Origin: HKEX_BASE,
-      Referer: pageUrl,
-      ...(cookie ? { Cookie: cookie } : {})
-    },
-    body: form.toString(),
+  const searchUrl = new URL('titleSearchServlet.do', pageUrl);
+  searchUrl.search = query.toString();
+  const results = await fetch(searchUrl, {
+    headers: { ...headers, Referer: pageUrl, ...(cookie ? { Cookie: cookie } : {}) },
     signal: AbortSignal.timeout(15000)
   });
   if (!results.ok) throw new Error('HKEX announcement search HTTP ' + results.status);
 
-  const html = await results.text();
-  const rows = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+  const data = await results.json();
+  if (!data || typeof data.result !== 'string') throw new Error('HKEX announcement search returned invalid data');
+  const rows = JSON.parse(data.result);
+  if (!Array.isArray(rows)) throw new Error('HKEX announcement search returned invalid results');
   const announcements = [];
   for (const row of rows) {
-    const link = row.match(/<a\b[^>]*href="([^"]+\.pdf(?:\?[^"]*)?)"[^>]*>([\s\S]*?)<\/a>/i);
-    if (!link) continue;
-    const title = decodeHtml(link[2].replace(/<[^>]*>/g, '').trim());
-    if (!MAJOR_ANNOUNCEMENT.test(title)) continue;
-    const dateMatch = row.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+    const text = [row.SHORT_TEXT, row.LONG_TEXT, row.TITLE]
+      .filter(Boolean).join(' ');
+    if (!MAJOR_ANNOUNCEMENT.test(text)) continue;
+    const dateMatch = String(row.DATE_TIME || '').match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
     const date = dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null;
+    if (!row.FILE_LINK) continue;
+    const url = new URL(row.FILE_LINK, HKEX_BASE).toString();
+    const title = decodeHtml(text.replace(/<br\s*\/?>/gi, ' · ').replace(/<[^>]*>/g, ' '))
+      .replace(/\s+/g, ' ').trim();
     announcements.push({
-      key: date + ':' + new URL(decodeHtml(link[1]), HKEX_BASE).toString(),
+      key: String(row.NEWS_ID || date + ':' + url),
       title,
       date,
-      url: new URL(decodeHtml(link[1]), HKEX_BASE).toString()
+      url
     });
   }
   return announcements;
