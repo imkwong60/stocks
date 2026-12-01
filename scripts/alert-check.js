@@ -5,6 +5,8 @@
  *   SUPABASE_URL, SUPABASE_ANON_KEY
  */
 const webpush = require('web-push');
+const OpenCC = require('opencc-js');
+const toTraditional = OpenCC.Converter({ from: 'cn', to: 'tw' });
 
 const QT_URL = 'https://qt.gtimg.cn/q=';
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://wanknivxcsrasdkkxmfr.supabase.co';
@@ -270,7 +272,7 @@ async function main() {
     if (hits.length) {
       const lines = hits.slice(0, 5).map((h) => {
         const sign = h.pct > 0 ? '+' : '';
-        return h.name + ' ' + sign + h.pct.toFixed(2) + '%';
+        return toTraditional(h.name) + ' ' + sign + h.pct.toFixed(2) + '%';
       });
       const body = lines.join(' · ') + (hits.length > 5 ? ' 等' + hits.length + '檔' : '');
       try {
@@ -283,8 +285,8 @@ async function main() {
             }
           },
           JSON.stringify({
-            title: '大幅波動 ≥' + ALERT_PCT + '%',
-            body: body,
+            title: toTraditional('大幅波動 ≥' + ALERT_PCT + '%'),
+            body: toTraditional(body),
             url: 'https://imkwong60.github.io/stocks/',
             tag: 'quote-move-' + day
           })
@@ -333,7 +335,7 @@ async function main() {
     const announcementList = Array.from(announcementHits.values());
     if (announcementList.length) {
       const body = announcementList.slice(0, 5).map((hit) =>
-        hit.name + '：' + hit.announcement.title
+        toTraditional(hit.name) + '：' + toTraditional(hit.announcement.title)
       ).join(' · ') + (announcementList.length > 5 ? ' 等' + announcementList.length + '則' : '');
       try {
         await webpush.sendNotification(
@@ -345,8 +347,8 @@ async function main() {
             }
           },
           JSON.stringify({
-            title: '港交所重大公告',
-            body,
+            title: toTraditional('港交所重大公告'),
+            body: toTraditional(body),
             url: announcementList[0].announcement.url,
             tag: 'hkex-announcement-' + utcDay()
           })
