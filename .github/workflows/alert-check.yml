@@ -2,8 +2,10 @@ name: Daily Alert Check
 
 on:
   schedule:
-    # 每天 01:00 UTC（和原本 vercel.json 一樣）
-    - cron: '0 1 * * *'
+    # 每天 03:00 UTC = 香港時間 11:00 AM
+    - cron: '0 3 * * *'
+    # 每天 20:00 UTC = 香港時間凌晨 4:00（美股收盤後）
+    - cron: '0 20 * * *'
   workflow_dispatch:  # 可手動觸發測試
 
 jobs:
