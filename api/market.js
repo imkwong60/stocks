@@ -12,6 +12,7 @@ const EVENT_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h
 const MAX_QUOTE_CACHE_ENTRIES = 100;
 const quoteCache = new Map();
 const eventCache = new Map();
+const fundamentalCache = new Map();
 
 const IP_WINDOW_MS = 60000;
 const IP_MAX_HITS = 300;
@@ -287,6 +288,92 @@ async function fetchYahooEvents(item) {
   return payload;
 }
 
+async function fetchYahooSeries(item, type) {
+  const ysym = toYahooSymbol(item);
+  const period2 = Math.floor(Date.now() / 1000) + 86400;
+  const url = 'https://query1.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/' +
+    ysym + '?type=' + encodeURIComponent(type) + '&period1=0&period2=' + period2;
+  const response = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) return null;
+  const data = await response.json();
+  const result = data && data.timeseries && data.timeseries.result && data.timeseries.result[0];
+  const values = result && result[type];
+  if (!Array.isArray(values)) return null;
+  const today = new Date().toISOString().slice(0, 10);
+  for (let i = values.length - 1; i >= 0; i--) {
+    const entry = values[i];
+    if (!entry || (entry.asOfDate && entry.asOfDate > today)) continue;
+    const value = entry.dataValue != null
+      ? Number(entry.dataValue)
+      : (entry.reportedValue && entry.reportedValue.raw != null ? Number(entry.reportedValue.raw) : null);
+    if (Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+async function getFundamentals(item) {
+  if (!item || (item.market !== 'hk' && item.market !== 'us') ||
+      typeof item.symbol !== 'string' || !/^[A-Za-z0-9.^-]{1,15}$/.test(item.symbol)) {
+    throw new Error('Invalid fundamentals request');
+  }
+  const normalized = { market: item.market, symbol: item.symbol.toUpperCase() };
+  const key = normalized.market + ':' + normalized.symbol;
+  const now = Date.now();
+  const cached = fundamentalCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.data;
+
+  const ysym = toYahooSymbol(normalized);
+  const chartUrl = YAHOO_CHART + ysym + '?interval=1d&range=1y&events=div%7Csplit';
+  const response = await fetch(chartUrl, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      Accept: 'application/json'
+    },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!response.ok) throw new Error('Yahoo chart HTTP ' + response.status);
+  const chart = await response.json();
+  const result = chart && chart.chart && chart.chart.result && chart.chart.result[0];
+  const meta = result && result.meta;
+  if (!meta) throw new Error('Yahoo chart data unavailable');
+
+  const optionalSeries = await Promise.all([
+    fetchYahooSeries(normalized, 'trailingBasicEPS'),
+    fetchYahooSeries(normalized, 'dividendPayoutRatio')
+  ]);
+  const price = Number(meta.regularMarketPrice);
+  const eps = optionalSeries[0];
+  let payoutRatio = optionalSeries[1];
+  if (payoutRatio == null && eps != null && eps > 0 && result.events && result.events.dividends) {
+    const oneYearAgo = Math.floor(Date.now() / 1000) - 365 * 24 * 60 * 60;
+    const annualDividends = Object.keys(result.events.dividends).reduce((sum, timestamp) => {
+      const event = result.events.dividends[timestamp];
+      return Number(timestamp) >= oneYearAgo && event && Number.isFinite(Number(event.amount))
+        ? sum + Number(event.amount)
+        : sum;
+    }, 0);
+    if (annualDividends > 0) payoutRatio = annualDividends / eps;
+  }
+  const payload = {
+    market: normalized.market,
+    symbol: normalized.symbol,
+    peRatio: eps != null && eps > 0 && Number.isFinite(price) ? price / eps : null,
+    payoutRatio,
+    yearHigh: meta.fiftyTwoWeekHigh != null && Number.isFinite(Number(meta.fiftyTwoWeekHigh))
+      ? Number(meta.fiftyTwoWeekHigh) : null,
+    yearLow: meta.fiftyTwoWeekLow != null && Number.isFinite(Number(meta.fiftyTwoWeekLow))
+      ? Number(meta.fiftyTwoWeekLow) : null
+  };
+  fundamentalCache.set(key, { expiresAt: now + EVENT_CACHE_TTL_MS, data: payload });
+  return payload;
+}
+
 
 /** 即時報價：港股／HSI → iTick；美股／美指 → Twelve Data */
 async function getItickRealtime(item) {
@@ -533,6 +620,7 @@ module.exports = async function handler(req, res) {
     if (body.action === 'quotes') return send(res, 200, await getQuotes(body.items));
     if (body.action === 'search') return send(res, 200, await searchSymbols(body.query));
     if (body.action === 'events') return send(res, 200, await getEvents(body.items));
+    if (body.action === 'fundamentals') return send(res, 200, await getFundamentals(body.item));
     if (body.action === 'itick_quote' || body.action === 'twelve_quote' || body.action === 'live_quote') {
       if (!body.item) return send(res, 400, { error: 'Missing item' });
       return send(res, 200, await getLiveQuote(body.item));
