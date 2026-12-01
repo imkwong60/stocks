@@ -221,6 +221,11 @@
     if (v >= 1e4) return (v / 1e4).toFixed(1) + '萬';
     return Math.round(v).toLocaleString('zh-Hant');
   }
+  function formatTurnover(v, currency) {
+    if (v == null || isNaN(v) || !v) return '—';
+    var prefix = currency === 'HKD' ? 'HK$' : currency === 'USD' ? 'US$' : (currency ? currency + ' ' : '');
+    return prefix + formatVol(v);
+  }
   // OpenCC 簡轉繁（CDN）；失敗時用詞表兜底
   var s2tConverter = null;
   try {
@@ -618,6 +623,7 @@
     var prev = num(fields[4]);
     var open = num(fields[5]);
     var volume = num(fields[6]);
+    var turnover = num(fields[37]);
     var change = num(fields[31]);
     var percent = num(fields[32]);
     var high = num(fields[33]);
@@ -638,6 +644,7 @@
       high: high,
       low: low,
       volume: volume || 0,
+      turnover: turnover,
       change: change != null ? change : (prev != null ? close - prev : null),
       changePct: percent,
       currency: currency,
@@ -1066,7 +1073,7 @@
     priceEl.style.color = priceColor;
     changeEl.textContent = ch.text;
     changeEl.className = 'stock-change ' + ch.cls;
-    var map = { vol: formatVol(q.volume), time: q.time || '—' };
+    var map = { turnover: formatTurnover(q.turnover, q.currency) };
     Object.keys(map).forEach(function (k) {
       var el = root.querySelector('[data-field="' + k + '"]');
       if (el) el.textContent = map[k];
@@ -1127,34 +1134,18 @@
     return p[0] + '年' + Number(p[1]) + '月' + Number(p[2]) + '日';
   }
 
-  function reportSearchUrl(market, symbol) {
-    if (market === 'hk') {
-      var code = String(symbol).replace(/\D/g, '').replace(/^0+/, '') || '0';
-      return 'https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh&stockCode=' +
-        encodeURIComponent(code) + '&newsTitle=' + encodeURIComponent('業績');
-    }
-    return 'https://www.sec.gov/edgar/search/#/q=' + encodeURIComponent(symbol) +
-      '&forms=10-K%2C10-Q%2C20-F%2C6-K';
-  }
-
   function renderFundamentalsHtml(data, market, symbol) {
     function metric(value, suffix, decimals) {
       var n = Number(value);
       return value == null || !Number.isFinite(n) ? '—' : n.toFixed(decimals) + suffix;
     }
-    var reportLink = isIndexSymbol(market, symbol) ? '' :
-      '<div style="margin-top:12px"><a class="pill primary" href="' +
-        escapeHtml(reportSearchUrl(market, symbol)) +
-        '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;text-decoration:none">' +
-        '查看／下載最新業績報告</a><div style="margin-top:6px;font-size:11px;color:var(--text-tertiary)">' +
-        '將開啟官方公告搜尋，可下載最新業績公告 PDF</div></div>';
     if (!data || data.error) {
       return '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);color:var(--text-tertiary);font-size:13px">' +
-        '公司基本資料暫不可用' + reportLink + '</div>';
+        '公司基本資料暫不可用</div>';
     }
     var items = [
       { title: '市盈率（TTM）', value: metric(data.peRatio, ' 倍', 2) },
-      { title: '派息比率', value: metric(data.payoutRatio == null ? null : data.payoutRatio * 100, '%', 2) },
+      { title: '息率', value: metric(data.dividendYield == null ? null : data.dividendYield * 100, '%', 2) },
       { title: '52週最高', value: formatPrice(data.yearHigh, market, symbol) },
       { title: '52週最低', value: formatPrice(data.yearLow, market, symbol) }
     ];
@@ -1165,8 +1156,7 @@
     return '<div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border)">' +
       '<div style="font-weight:600;font-size:14px;margin-bottom:8px">估值與歷史區間</div>' +
       '<div class="detail-grid">' + cards + '</div>' +
-      '<div style="margin-top:8px;font-size:11px;color:var(--text-tertiary)">市盈率按最新股價及過去十二個月每股盈利估算；派息比率缺少來源數據時按近12月派息／TTM EPS估算。資料來源：Yahoo Finance</div>' +
-      reportLink + '</div>';
+      '<div style="margin-top:8px;font-size:11px;color:var(--text-tertiary)">市盈率按最新股價及過去十二個月每股盈利估算；息率按近12個月派息／最新股價估算。資料來源：Yahoo Finance</div></div>';
   }
 
   async function loadFundamentals(market, symbol) {
@@ -1184,6 +1174,34 @@
     if (!res.ok) throw new Error(payload.error || 'fundamentals failed');
     payload._ts = Date.now();
     fundamentalsCache[key] = payload;
+    return payload;
+  }
+
+  function renderReportHtml(report, error) {
+    if (report && report.url) {
+      var reportInstructions = report.source === 'SEC EDGAR'
+        ? '在 SEC 結果選最新的 10-K／10-Q／20-F／6-K 文件，再開啟或下載'
+        : '開啟官方 PDF 報告後可下載或另存';
+      return '<div style="margin-top:12px"><a class="pill primary" href="' + escapeHtml(report.url) +
+        '" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;text-decoration:none">' +
+        '查看／下載最新業績報告</a><div style="margin-top:6px;font-size:12px;color:var(--text-secondary)">' +
+        escapeHtml(report.title || '業績報告') + (report.date ? ' · ' + escapeHtml(report.date) : '') +
+        '</div><div style="margin-top:4px;font-size:11px;color:var(--text-tertiary)">來源：' +
+        escapeHtml(report.source || '官方公告') + ' · ' + reportInstructions + '</div></div>';
+    }
+    return '<div style="margin-top:12px;font-size:12px;color:var(--text-tertiary)">' +
+      (error ? '暫時無法取得官方業績報告，請稍後再試。' : '正在查找最新業績報告…') + '</div>';
+  }
+
+  async function loadLatestReport(market, symbol) {
+    var res = await fetch(marketApiUrl(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({ action: 'latest_report', item: { market: market, symbol: symbol } })
+    });
+    var payload = await res.json();
+    if (!res.ok) throw new Error(payload.error || 'latest report unavailable');
     return payload;
   }
 
@@ -2042,7 +2060,7 @@
         key: key, market: market, symbol: symbol,
         name: lookupName(market, symbol, raw.tc_name || raw.name || raw.sc_name || symbol),
         price: price, prevClose: prev, open: num(raw.open_price), high: num(raw.high_price), low: num(raw.low_price),
-        volume: num(raw.volume) || 0, change: change, changePct: pct, currency: market === 'hk' ? 'HKD' : 'USD',
+        volume: num(raw.volume) || 0, turnover: num(raw.turnover), change: change, changePct: pct, currency: market === 'hk' ? 'HKD' : 'USD',
         time: timeText || raw.data_date || '',
         source: 'live', liveSource: 'futu', fetchedAt: Date.now()
       };
@@ -2301,9 +2319,9 @@
           : (q.market === 'hk' ? '列表：騰訊財經 · 可按「更新即時報價」' : '列表：騰訊財經 · 可按「更新即時報價」')) +
       '</div>' +
       '<div class="detail-grid">' +
-      '<div class="detail-item"><label>成交量</label><span data-field="vol">' + formatVol(q.volume) + '</span></div>' +
-      '<div class="detail-item"><label>更新時間</label><span data-field="time" style="font-size:13px">' + escapeHtml(q.time || '—') + '</span></div>' +
+      '<div class="detail-item"><label>成交額</label><span data-field="turnover">' + formatTurnover(q.turnover, q.currency) + '</span></div>' +
       '</div>' +
+      '<div id="modal-report">' + (isIndexSymbol(q.market, q.symbol) ? '' : renderReportHtml(null, false)) + '</div>' +
       '<div id="modal-fundamentals"><div style="margin-top:16px;color:var(--text-tertiary);font-size:13px">載入公司基本資料…</div></div>' +
       '<div id="modal-events"><div style="margin-top:16px;color:var(--text-tertiary);font-size:13px">載入企業日程…</div></div>' +
       '<div class="modal-actions">' +
@@ -2326,6 +2344,17 @@
       var box = document.getElementById('modal-fundamentals');
       if (box) box.innerHTML = renderFundamentalsHtml(null, q.market, q.symbol);
     });
+    if (!isIndexSymbol(q.market, q.symbol)) {
+      loadLatestReport(q.market, q.symbol).then(function (report) {
+        if (selectedKey !== key) return;
+        var box = document.getElementById('modal-report');
+        if (box) box.innerHTML = renderReportHtml(report, false);
+      }).catch(function () {
+        if (selectedKey !== key) return;
+        var box = document.getElementById('modal-report');
+        if (box) box.innerHTML = renderReportHtml(null, true);
+      });
+    }
     var liveBtn = document.getElementById('modal-live-refresh');
     if (liveBtn) {
       liveBtn.onclick = function () {
@@ -2475,12 +2504,13 @@
         // 保留剛用閃電取得的即時報價，避免被騰訊延遲價蓋掉
         if (existing && existing.source === 'live' && existing.fetchedAt &&
             (Date.now() - existing.fetchedAt) < LIVE_HOLD_MS) {
-          // 仍可補名稱／成交量等非價格欄位
+          // 仍可補名稱／成交額等非價格欄位
           if (incoming) {
             if (incoming.name && (!existing.name || existing.name === existing.symbol)) {
               existing.name = incoming.name;
             }
             if (incoming.volume && !existing.volume) existing.volume = incoming.volume;
+            if (incoming.turnover && !existing.turnover) existing.turnover = incoming.turnover;
           }
           return;
         }
@@ -3135,7 +3165,7 @@
 
   if ('serviceWorker' in navigator) {
     renderAlertSettings();
-  navigator.serviceWorker.register('sw.js?v=45').then(function (reg) {
+  navigator.serviceWorker.register('sw.js?v=46').then(function (reg) {
       try { reg.update(); } catch (e) {}
     }).catch(function () {});
   }
