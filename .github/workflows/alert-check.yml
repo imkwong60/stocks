@@ -21,7 +21,7 @@ jobs:
           node-version: '20'
 
       - name: Install dependencies
-        run: npm install web-push
+        run: npm install
 
       - name: Run alert check
         env:
