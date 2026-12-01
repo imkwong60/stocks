@@ -1,6 +1,7 @@
 /**
  * 行情：騰訊 qt.gtimg.cn（報價）
  * 企業日程：Yahoo Finance chart events（除息／拆股；業績盡力而為）
+ * 基本面與業績：Yahoo Finance、港交所公告及 SEC EDGAR
  * 無需 API key
  */
 const QT_URL = 'https://qt.gtimg.cn/q=';
@@ -13,6 +14,7 @@ const MAX_QUOTE_CACHE_ENTRIES = 100;
 const quoteCache = new Map();
 const eventCache = new Map();
 const fundamentalCache = new Map();
+const reportCache = new Map();
 
 const IP_WINDOW_MS = 60000;
 const IP_MAX_HITS = 300;
@@ -104,6 +106,7 @@ function fieldsToQuote(wire, fields, requested) {
   const percent = parseNum(fields[32]);
   const high = parseNum(fields[33]);
   const low = parseNum(fields[34]);
+  const turnover = parseNum(fields[37]);
   const datetime = fields[30] || '';
   let currency = requested.market === 'hk' ? 'HKD' : 'USD';
   if (requested.market === 'us' && fields[35] && /^[A-Z]{3}$/.test(fields[35])) currency = fields[35];
@@ -118,6 +121,7 @@ function fieldsToQuote(wire, fields, requested) {
     percent_change: percent,
     open, high, low,
     volume: volume || 0,
+    turnover,
     currency,
     datetime
   };
@@ -343,14 +347,10 @@ async function getFundamentals(item) {
   const meta = result && result.meta;
   if (!meta) throw new Error('Yahoo chart data unavailable');
 
-  const optionalSeries = await Promise.all([
-    fetchYahooSeries(normalized, 'trailingBasicEPS'),
-    fetchYahooSeries(normalized, 'dividendPayoutRatio')
-  ]);
+  const eps = await fetchYahooSeries(normalized, 'trailingBasicEPS');
   const price = Number(meta.regularMarketPrice);
-  const eps = optionalSeries[0];
-  let payoutRatio = optionalSeries[1];
-  if (payoutRatio == null && eps != null && eps > 0 && result.events && result.events.dividends) {
+  let dividendYield = null;
+  if (result.events && result.events.dividends && Number.isFinite(price) && price > 0) {
     const oneYearAgo = Math.floor(Date.now() / 1000) - 365 * 24 * 60 * 60;
     const annualDividends = Object.keys(result.events.dividends).reduce((sum, timestamp) => {
       const event = result.events.dividends[timestamp];
@@ -358,13 +358,13 @@ async function getFundamentals(item) {
         ? sum + Number(event.amount)
         : sum;
     }, 0);
-    if (annualDividends > 0) payoutRatio = annualDividends / eps;
+    dividendYield = annualDividends / price;
   }
   const payload = {
     market: normalized.market,
     symbol: normalized.symbol,
     peRatio: eps != null && eps > 0 && Number.isFinite(price) ? price / eps : null,
-    payoutRatio,
+    dividendYield,
     yearHigh: meta.fiftyTwoWeekHigh != null && Number.isFinite(Number(meta.fiftyTwoWeekHigh))
       ? Number(meta.fiftyTwoWeekHigh) : null,
     yearLow: meta.fiftyTwoWeekLow != null && Number.isFinite(Number(meta.fiftyTwoWeekLow))
@@ -372,6 +372,137 @@ async function getFundamentals(item) {
   };
   fundamentalCache.set(key, { expiresAt: now + EVENT_CACHE_TTL_MS, data: payload });
   return payload;
+}
+
+function getSetCookieHeader(response) {
+  if (response.headers && typeof response.headers.getSetCookie === 'function') {
+    return response.headers.getSetCookie();
+  }
+  const value = response.headers && response.headers.get('set-cookie');
+  return value ? value.split(/,(?=\s*[^;,=\s]+=)/) : [];
+}
+
+function cookiesFromResponse(response) {
+  return getSetCookieHeader(response).map((cookie) => cookie.split(';')[0]).join('; ');
+}
+
+function decodeHtml(text) {
+  return String(text)
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (match, code) => String.fromCodePoint(Number(code)));
+}
+
+async function fetchHkLatestReport(item) {
+  const base = 'https://www1.hkexnews.hk';
+  const pageUrl = base + '/search/titlesearch.xhtml?lang=zh';
+  const headers = { 'User-Agent': 'Mozilla/5.0 (compatible; QuotePWA/1.0)', Accept: 'text/html,application/json' };
+  const page = await fetch(pageUrl, { headers, signal: AbortSignal.timeout(10000) });
+  if (!page.ok) throw new Error('HKEX search HTTP ' + page.status);
+  let cookie = cookiesFromResponse(page);
+
+  const code = item.symbol.replace(/\D/g, '').padStart(5, '0');
+  const lookupUrl = base + '/search/partial.do?lang=ZH&type=A&name=' + encodeURIComponent(code) +
+    '&market=SEHK&callback=callback';
+  const lookup = await fetch(lookupUrl, {
+    headers: { ...headers, Referer: pageUrl, ...(cookie ? { Cookie: cookie } : {}) },
+    signal: AbortSignal.timeout(10000)
+  });
+  if (!lookup.ok) throw new Error('HKEX stock lookup HTTP ' + lookup.status);
+  cookie = [cookie, cookiesFromResponse(lookup)].filter(Boolean).join('; ');
+  const jsonp = await lookup.text();
+  const jsonMatch = jsonp.match(/callback\(([\s\S]*)\)\s*;?\s*$/);
+  if (!jsonMatch) throw new Error('HKEX stock lookup returned invalid data');
+  const stockInfo = JSON.parse(jsonMatch[1]).stockInfo || [];
+  const stock = stockInfo.find((entry) => String(entry.code).replace(/^0+/, '') === code.replace(/^0+/, ''));
+  if (!stock) throw new Error('HKEX stock not found');
+
+  const now = new Date();
+  for (const months of [12, 36]) {
+    const from = new Date(now);
+    from.setMonth(from.getMonth() - months);
+    const form = new URLSearchParams({
+      lang: 'ZH',
+      category: '0',
+      market: 'SEHK',
+      searchType: '0',
+      documentType: '',
+      t1code: '',
+      t2Gcode: '',
+      t2code: '',
+      stockId: String(stock.stockId),
+      from: from.toISOString().slice(0, 10),
+      to: now.toISOString().slice(0, 10),
+      title: '業績'
+    });
+    const results = await fetch(base + '/search/titlesearch.xhtml', {
+      method: 'POST',
+      headers: {
+        ...headers,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Origin: base,
+        Referer: pageUrl,
+        ...(cookie ? { Cookie: cookie } : {})
+      },
+      body: form.toString(),
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!results.ok) throw new Error('HKEX report search HTTP ' + results.status);
+    cookie = [cookie, cookiesFromResponse(results)].filter(Boolean).join('; ');
+    const html = await results.text();
+    const rows = html.match(/<tr\b[\s\S]*?<\/tr>/gi) || [];
+    for (const row of rows) {
+      if (!/業績/.test(row)) continue;
+      const link = row.match(/<a\b[^>]*href="([^"]+\.pdf)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!link) continue;
+      const dateMatch = row.match(/\b(\d{2})\/(\d{2})\/(\d{4})\b/);
+      return {
+        market: item.market,
+        symbol: item.symbol,
+        title: decodeHtml(link[2].replace(/<[^>]*>/g, '').trim()),
+        date: dateMatch ? dateMatch[3] + '-' + dateMatch[2] + '-' + dateMatch[1] : null,
+        url: new URL(decodeHtml(link[1]), base).toString(),
+        source: 'HKEX'
+      };
+    }
+  }
+  throw new Error('No HKEX earnings report found');
+}
+
+async function fetchUsLatestReport(item) {
+  return {
+    market: item.market,
+    symbol: item.symbol,
+    title: 'SEC EDGAR 業績文件搜尋結果',
+    date: null,
+    url: 'https://www.sec.gov/edgar/search/#/category=custom&entityName=' + encodeURIComponent(item.symbol) +
+      '&forms=10-K%252C10-Q%2C20-F%2C6-K',
+    source: 'SEC EDGAR'
+  };
+}
+
+async function getLatestReport(item) {
+  if (!item || (item.market !== 'hk' && item.market !== 'us') ||
+      typeof item.symbol !== 'string' || !/^[A-Za-z0-9.^-]{1,15}$/.test(item.symbol)) {
+    throw new Error('Invalid report request');
+  }
+  const normalized = { market: item.market, symbol: item.symbol.toUpperCase() };
+  if ((normalized.market === 'hk' && !/^\d{1,5}$/.test(normalized.symbol)) ||
+      (normalized.market === 'us' && !/^[A-Z][A-Z0-9.-]{0,14}$/.test(normalized.symbol))) {
+    throw new Error('Invalid report request');
+  }
+  const key = normalized.market + ':' + normalized.symbol;
+  const now = Date.now();
+  const cached = reportCache.get(key);
+  if (cached && cached.expiresAt > now) return cached.data;
+  const report = normalized.market === 'hk'
+    ? await fetchHkLatestReport(normalized)
+    : await fetchUsLatestReport(normalized);
+  reportCache.set(key, { expiresAt: now + EVENT_CACHE_TTL_MS, data: report });
+  return report;
 }
 
 
@@ -426,6 +557,7 @@ async function getItickRealtime(item) {
       high: raw.h != null ? Number(raw.h) : null,
       low: raw.l != null ? Number(raw.l) : null,
       volume: raw.v != null ? Number(raw.v) : 0,
+      turnover: raw.turnover != null ? Number(raw.turnover) : null,
       currency: 'HKD',
       datetime,
       source: 'itick'
@@ -479,6 +611,7 @@ async function getTwelveRealtime(item) {
       high: payload.high != null ? Number(payload.high) : null,
       low: payload.low != null ? Number(payload.low) : null,
       volume: payload.volume != null ? Number(payload.volume) : 0,
+      turnover: payload.turnover != null ? Number(payload.turnover) : null,
       currency: payload.currency || 'USD',
       datetime: payload.datetime || payload.timestamp || '',
       source: 'twelve'
@@ -621,6 +754,7 @@ module.exports = async function handler(req, res) {
     if (body.action === 'search') return send(res, 200, await searchSymbols(body.query));
     if (body.action === 'events') return send(res, 200, await getEvents(body.items));
     if (body.action === 'fundamentals') return send(res, 200, await getFundamentals(body.item));
+    if (body.action === 'latest_report') return send(res, 200, await getLatestReport(body.item));
     if (body.action === 'itick_quote' || body.action === 'twelve_quote' || body.action === 'live_quote') {
       if (!body.item) return send(res, 400, { error: 'Missing item' });
       return send(res, 200, await getLiveQuote(body.item));
